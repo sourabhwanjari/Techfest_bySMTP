@@ -1,20 +1,24 @@
 """
-Hardened Admin Authentication & Session Management.
+Hardened, Serverless-Safe Admin Authentication & Session Management.
 
 Security guarantees:
 1. Admin password is stored ONLY as a bcrypt hash in ADMIN_PASSWORD_HASH (.env).
    There is NO default password — login fails closed (503) if unset.
-2. Sessions live server-side in memory with a 30-minute idle timeout.
-3. Session ID is sent ONLY via an HttpOnly, SameSite, Secure (in prod) cookie.
-4. State-changing admin endpoints enforce double-submit CSRF header (X-CSRF-Token).
-5. Brute-force lockout: 5 wrong password attempts lock login for 15 minutes (423).
+2. Sessions use HMAC-SHA256 signed payloads inside an HttpOnly, SameSite, Secure
+   (in prod) cookie, so they work identically across Vercel serverless instances
+   AND single-worker servers, with a strict 30-minute sliding idle timeout.
+3. State-changing admin endpoints enforce double-submit CSRF header (X-CSRF-Token).
+4. Brute-force lockout: 5 wrong password attempts lock login for 15 minutes (423).
 """
 
+import base64
+import hashlib
 import hmac
+import json
 import secrets
 import time
-from dataclasses import dataclass, field
-from typing import Dict, Optional, Tuple
+from dataclasses import dataclass
+from typing import Dict, Optional, Set
 
 import bcrypt
 from fastapi import Depends, HTTPException, Request, Response, status
@@ -41,15 +45,90 @@ class LockoutState:
     locked_until: float = 0.0
 
 
-# Server-side stores (single-worker deployment required, matching registration_lock)
-_sessions: Dict[str, AdminSession] = {}
+# In-memory revocation & brute-force lockout stores (plus HMAC-signed stateless cookie)
+_revoked_sessions: Set[str] = set()
 _lockouts: Dict[str, LockoutState] = {}
 
 
 def reset_auth_state_for_tests() -> None:
-    """Clear in-memory sessions and lockouts (used only by automated tests)."""
-    _sessions.clear()
+    """Clear in-memory revoked sessions and lockouts (used only by automated tests)."""
+    _revoked_sessions.clear()
     _lockouts.clear()
+
+
+def get_signing_key() -> bytes:
+    """Return server HMAC signing key (SESSION_SECRET or derived from ADMIN_PASSWORD_HASH)."""
+    cfg = get_settings()
+    if cfg.session_secret.strip():
+        return cfg.session_secret.strip().encode("utf-8")
+    if cfg.admin_password_hash.strip():
+        return hashlib.sha256(
+            f"tf-session:{cfg.admin_password_hash.strip()}".encode("utf-8")
+        ).digest()
+    raise RuntimeError("Neither SESSION_SECRET nor ADMIN_PASSWORD_HASH is configured.")
+
+
+def _b64u_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64u_decode(text: str) -> bytes:
+    pad = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def sign_payload(payload: dict) -> str:
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    b64 = _b64u_encode(raw)
+    sig = hmac.new(get_signing_key(), b64.encode("ascii"), hashlib.sha256).digest()
+    return f"{b64}.{_b64u_encode(sig)}"
+
+
+def verify_signed_payload(token: str) -> Optional[dict]:
+    if not token or "." not in token:
+        return None
+    b64, sig_b64 = token.rsplit(".", 1)
+    try:
+        expected_sig = _b64u_encode(
+            hmac.new(get_signing_key(), b64.encode("ascii"), hashlib.sha256).digest()
+        )
+        if not hmac.compare_digest(expected_sig, sig_b64):
+            return None
+        return json.loads(_b64u_decode(b64).decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _set_session_cookies(response: Response, session: AdminSession) -> None:
+    settings = get_settings()
+    max_age = settings.session_idle_minutes * 60
+    signed_cookie = sign_payload(
+        {
+            "sid": session.session_id,
+            "csrf": session.csrf_token,
+            "iat": int(session.created_at),
+            "last": int(session.last_activity),
+            "actor": session.actor,
+        }
+    )
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=signed_cookie,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite,
+        max_age=max_age,
+        path="/",
+    )
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=session.csrf_token,
+        httponly=False,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite,
+        max_age=max_age,
+        path="/",
+    )
 
 
 def verify_admin_password(plain_password: str) -> bool:
@@ -71,7 +150,6 @@ def verify_admin_password(plain_password: str) -> bool:
             stored_hash.encode("utf-8"),
         )
     except ValueError:
-        # Invalid bcrypt hash format — fail closed
         return False
 
 
@@ -83,7 +161,6 @@ def _client_key(request: Request) -> str:
 
 
 def check_login_lockout(request: Request) -> None:
-    """Raise 423 Locked if this IP exceeded max failed attempts within the lockout window."""
     key = _client_key(request)
     state = _lockouts.get(key)
     if not state:
@@ -96,16 +173,11 @@ def check_login_lockout(request: Request) -> None:
             status_code=status.HTTP_423_LOCKED,
             detail=f"Too many failed login attempts. Try again in {remaining_min} minute(s).",
         )
-    # Lockout expired — reset cleanly
     if state.locked_until > 0 and state.locked_until <= now:
         _lockouts.pop(key, None)
 
 
 def record_login_failure(request: Request) -> bool:
-    """
-    Increment failed attempt counter for this IP.
-    Returns True if this failure just triggered the 15-minute lockout.
-    """
     settings = get_settings()
     key = _client_key(request)
     state = _lockouts.setdefault(key, LockoutState())
@@ -121,76 +193,55 @@ def clear_login_failures(request: Request) -> None:
 
 
 def create_admin_session(response: Response) -> AdminSession:
-    """Create a fresh server-side session and attach HttpOnly + CSRF cookies."""
-    settings = get_settings()
-    now = time.monotonic()
-    session_id = secrets.token_urlsafe(32)
-    csrf_token = secrets.token_urlsafe(32)
+    now = time.time()
     session = AdminSession(
-        session_id=session_id,
-        csrf_token=csrf_token,
+        session_id=secrets.token_urlsafe(24),
+        csrf_token=secrets.token_urlsafe(24),
         created_at=now,
         last_activity=now,
     )
-    _sessions[session_id] = session
-
-    max_age = settings.session_idle_minutes * 60
-    # Session cookie: HttpOnly (unreadable by JS), SameSite, Secure in production
-    response.set_cookie(
-        key=SESSION_COOKIE_NAME,
-        value=session_id,
-        httponly=True,
-        secure=settings.cookie_secure,
-        samesite=settings.cookie_samesite,
-        max_age=max_age,
-        path="/",
-    )
-    # CSRF cookie: readable by frontend JS so Axios can echo it in X-CSRF-Token
-    response.set_cookie(
-        key=CSRF_COOKIE_NAME,
-        value=csrf_token,
-        httponly=False,
-        secure=settings.cookie_secure,
-        samesite=settings.cookie_samesite,
-        max_age=max_age,
-        path="/",
-    )
+    _set_session_cookies(response, session)
     return session
 
 
 def destroy_admin_session(request: Request, response: Response) -> Optional[str]:
-    """Delete session server-side and clear auth cookies."""
-    sid = request.cookies.get(SESSION_COOKIE_NAME, "")
-    removed = _sessions.pop(sid, None)
+    cookie_val = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
+    data = verify_signed_payload(cookie_val)
+    if data and data.get("sid"):
+        _revoked_sessions.add(str(data["sid"]))
     response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
     response.delete_cookie(key=CSRF_COOKIE_NAME, path="/")
-    return removed.actor if removed else None
+    return str(data.get("actor", "admin")) if data else None
 
 
 def require_admin(request: Request, response: Response) -> AdminSession:
-    """
-    Validate the HttpOnly session cookie server-side and enforce 30-min idle expiry.
-    Sliding idle expiry: refreshes last_activity and cookie max_age on every valid call.
-    """
+    """Validate HMAC-signed HttpOnly session cookie and enforce 30-min idle expiry."""
     settings = get_settings()
-    sid = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
-    if not sid:
+    cookie_val = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
+    if not cookie_val:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Admin login required.",
         )
 
-    session = _sessions.get(sid)
-    if session is None:
+    data = verify_signed_payload(cookie_val)
+    if not data or not data.get("sid") or not data.get("csrf"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired session. Please log in again.",
         )
 
+    sid = str(data["sid"])
+    if sid in _revoked_sessions:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session logged out. Please log in again.",
+        )
+
     idle_limit = settings.session_idle_minutes * 60
-    now = time.monotonic()
-    if (now - session.last_activity) > idle_limit:
-        _sessions.pop(sid, None)
+    now = time.time()
+    last = float(data.get("last", 0))
+    if (now - last) > idle_limit:
         response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
         response.delete_cookie(key=CSRF_COOKIE_NAME, path="/")
         raise HTTPException(
@@ -198,7 +249,15 @@ def require_admin(request: Request, response: Response) -> AdminSession:
             detail="Session expired due to inactivity. Please log in again.",
         )
 
-    session.last_activity = now
+    session = AdminSession(
+        session_id=sid,
+        csrf_token=str(data["csrf"]),
+        created_at=float(data.get("iat", now)),
+        last_activity=now,
+        actor=str(data.get("actor", "admin")),
+    )
+    # Refresh sliding idle timestamp on valid activity
+    _set_session_cookies(response, session)
     return session
 
 

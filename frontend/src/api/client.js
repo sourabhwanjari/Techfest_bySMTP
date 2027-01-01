@@ -1,7 +1,10 @@
 import axios from "axios";
 
+// In production on Vercel Services, use same-origin relative paths (/api/...)
+// In local dev, call FastAPI on http://127.0.0.1:8000 (unless VITE_API_URL overrides).
 const API_BASE_URL =
-  import.meta.env.VITE_API_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
+  import.meta.env.VITE_API_URL?.replace(/\/$/, "") ??
+  (import.meta.env.PROD ? "" : "http://127.0.0.1:8000");
 
 const ADMIN_EMAIL_KEY = "tf_admin_email";
 

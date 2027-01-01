@@ -162,7 +162,7 @@ def test_send_without_confirm_expired_reused_changed_list_and_double_send(monkey
 
     # 4) Confirm with expired token -> 400
     rec = get_token(tok)
-    rec.expires_at = time.monotonic() - 1
+    rec.expires_at = time.time() - 1
     expired = client.post(
         "/api/admin/certificates/confirm-send",
         json={"confirmation_token": tok, "password": TEST_ADMIN_PASSWORD},

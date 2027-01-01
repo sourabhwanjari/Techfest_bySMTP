@@ -33,6 +33,7 @@ class Settings(BaseSettings):
 
     # Admin auth settings (NO default password — set ADMIN_PASSWORD_HASH in .env)
     admin_password_hash: str = ""
+    session_secret: str = ""
     admin_email: str = "hackthonfromds@gmail.com"
     session_idle_minutes: int = 30
     cookie_secure: bool = False  # Set true in production (HTTPS)!

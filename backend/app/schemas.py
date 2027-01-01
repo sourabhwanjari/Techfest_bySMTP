@@ -208,7 +208,7 @@ class PrepareSendIn(BaseModel):
 
 
 class ConfirmSendIn(BaseModel):
-    confirmation_token: str = Field(min_length=10, max_length=200)
+    confirmation_token: str = Field(min_length=10, max_length=1024)
     password: str = Field(min_length=1, max_length=200)
 
 

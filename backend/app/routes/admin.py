@@ -32,6 +32,7 @@ from app.cert_send_tokens import (
     consume_token,
     create_confirmation_token,
     get_token,
+    is_jti_used_in_audit,
 )
 from app.certificate_service import (
     build_certificate_filename,
@@ -754,9 +755,9 @@ def confirm_certificate_send(
     token_rec = get_token(payload.confirmation_token)
     if token_rec is None:
         raise HTTPException(status_code=400, detail="Invalid confirmation token.")
-    if token_rec.used:
+    if token_rec.used or is_jti_used_in_audit(token_rec.jti, sheets_service.get_audit_logs(limit=200)):
         raise HTTPException(status_code=400, detail="Confirmation token has already been used.")
-    if time.monotonic() > token_rec.expires_at:
+    if time.time() > token_rec.expires_at:
         raise HTTPException(status_code=400, detail="Confirmation token has expired (5 min limit). Please prepare again.")
 
     # Recompute exact recipient list right now and reject if anything changed!
@@ -789,7 +790,7 @@ def confirm_certificate_send(
         "send_confirmed",
         session.actor,
         event.event_id,
-        f"type={token_rec.cert_type} mode={token_rec.mode} count={len(current_recipients)}",
+        f"type={token_rec.cert_type} mode={token_rec.mode} count={len(current_recipients)} jti={token_rec.jti}",
     )
 
     background_tasks.add_task(
